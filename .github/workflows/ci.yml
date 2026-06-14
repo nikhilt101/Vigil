@@ -1,0 +1,83 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  validate-configs:
+    name: Validate configs
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate Prometheus config
+        run: |
+          docker run --rm \
+            -v ${{ github.workspace }}/configs/prometheus:/etc/prometheus \
+            prom/prometheus:v2.51.2 \
+            promtool check config /etc/prometheus/prometheus.yml
+
+      - name: Validate alert rules
+        run: |
+          docker run --rm \
+            -v ${{ github.workspace }}/configs/prometheus:/etc/prometheus \
+            prom/prometheus:v2.51.2 \
+            promtool check rules /etc/prometheus/rules/alerts.yml
+
+      - name: Validate OTel Collector config
+        run: |
+          docker run --rm \
+            -v ${{ github.workspace }}/configs/otel-collector:/etc/otel \
+            otel/opentelemetry-collector-contrib:0.98.0 \
+            validate --config /etc/otel/config.yaml
+
+      - name: Validate Grafana dashboard JSON
+        run: |
+          for f in configs/grafana/dashboards/*.json; do
+            echo "Validating $f..."
+            python3 -c "import json,sys; json.load(open('$f'))" && echo "  ✓ valid"
+          done
+
+  docker-compose-up:
+    name: Smoke test (docker compose up)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Copy env file
+        run: cp .env.example .env
+
+      - name: Start stack
+        run: docker compose up -d
+
+      - name: Wait for Grafana
+        run: |
+          echo "Waiting for Grafana..."
+          for i in $(seq 1 30); do
+            if curl -sf http://localhost:3000/api/health; then
+              echo "Grafana is up"
+              exit 0
+            fi
+            sleep 3
+          done
+          echo "Grafana did not start in time"
+          docker compose logs grafana
+          exit 1
+
+      - name: Wait for Prometheus
+        run: |
+          for i in $(seq 1 20); do
+            if curl -sf http://localhost:9090/-/ready; then
+              echo "Prometheus is up"
+              exit 0
+            fi
+            sleep 3
+          done
+          exit 1
+
+      - name: Dump logs on failure
+        if: failure()
+        run: docker compose logs
